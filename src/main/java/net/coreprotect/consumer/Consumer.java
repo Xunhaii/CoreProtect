@@ -7,13 +7,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import org.bukkit.Bukkit;
-import org.bukkit.block.BlockState;
-import org.bukkit.inventory.ItemStack;
 
 import net.coreprotect.CoreProtect;
 import net.coreprotect.config.ConfigHandler;
@@ -21,6 +20,7 @@ import net.coreprotect.consumer.process.Process;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DuckDBRecovery;
 import net.coreprotect.language.Phrase;
+import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.ErrorReporter;
@@ -37,6 +37,9 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
     }
 
     private static Thread consumerThread = null;
+    private static final Object pauseMonitor = new Object();
+    private static boolean operationPaused = false;
+    private static boolean maintenancePaused = false;
     private static final ReentrantReadWriteLock databaseLifecycle = new ReentrantReadWriteLock(true);
     private static final Object rollbackPurgeGate = new Object();
     private static long pendingRollbackPublications = 0;
@@ -57,23 +60,7 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
     // public static ConcurrentHashMap<Integer, Integer[]> consumer_id = new ConcurrentHashMap<>();
     public static Map<Integer, Integer[]> consumer_id = Collections.synchronizedMap(new HashMap<>());
     public static ConcurrentHashMap<Integer, Map<Integer, String[]>> consumerUsers = new ConcurrentHashMap<>(4, 0.75f, 2);
-    @Deprecated
-    public static ConcurrentHashMap<Integer, Map<Integer, String>> consumerStrings = new ConcurrentHashMap<>(4, 0.75f, 2);
-    @Deprecated
-    public static ConcurrentHashMap<Integer, Map<Integer, Object[]>> consumerSigns = new ConcurrentHashMap<>(4, 0.75f, 2);
-    @Deprecated
-    public static ConcurrentHashMap<Integer, Map<Integer, ItemStack[]>> consumerContainers = new ConcurrentHashMap<>(4, 0.75f, 2);
-    @Deprecated
-    public static ConcurrentHashMap<Integer, Map<Integer, Object>> consumerInventories = new ConcurrentHashMap<>(4, 0.75f, 2);
-    @Deprecated
-    public static ConcurrentHashMap<Integer, Map<Integer, List<BlockState>>> consumerBlockList = new ConcurrentHashMap<>(4, 0.75f, 2);
-    @Deprecated
-    public static ConcurrentHashMap<Integer, Map<Integer, List<Object[]>>> consumerObjectArrayList = new ConcurrentHashMap<>(4, 0.75f, 2);
-    @Deprecated
-    public static ConcurrentHashMap<Integer, Map<Integer, List<Object>>> consumerObjectList = new ConcurrentHashMap<>(4, 0.75f, 2);
-
     public static ConcurrentHashMap<Integer, Map<Integer, Object>> consumerObjects = new ConcurrentHashMap<>(4, 0.75f, 2);
-    // ^merge maps into single object based map
 
     private static void errorDelay() {
         try {
@@ -110,11 +97,28 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
     }
 
     public static int getConsumerSize(int id) {
-        if (id == 0 || id == 1) {
-            return Consumer.consumer.get(id).size();
+        if (id != 0 && id != 1) {
+            return 0;
         }
+        synchronized (Queue.class) {
+            ArrayList<Object[]> records = consumer.get(id);
+            return records == null ? 0 : records.size();
+        }
+    }
 
-        return 0;
+    public static boolean hasPendingConsumerData() {
+        synchronized (Queue.class) {
+            synchronized (consumer_id) {
+                for (int id = 0; id < 2; id++) {
+                    Integer[] state = consumer_id.get(id);
+                    ArrayList<Object[]> data = consumer.get(id);
+                    if ((state != null && state[1] > 0) || (data != null && !data.isEmpty())) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
     }
 
     public static void initialize() {
@@ -124,6 +128,12 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
             databaseReloadBlockedForShutdown = false;
             databaseReloadShutdownSignal.complete(null);
             databaseReloadShutdownSignal = new CompletableFuture<>();
+        }
+        synchronized (pauseMonitor) {
+            operationPaused = false;
+            maintenancePaused = false;
+            isPaused = false;
+            pauseMonitor.notifyAll();
         }
         databaseReloadPaused = false;
         databaseReloadRunning = false;
@@ -139,20 +149,10 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
         Consumer.consumerUsers.put(1, new HashMap<>());
         Consumer.consumerObjects.put(0, new HashMap<>());
         Consumer.consumerObjects.put(1, new HashMap<>());
-        Consumer.consumerStrings.put(0, new HashMap<>());
-        Consumer.consumerStrings.put(1, new HashMap<>());
-        Consumer.consumerSigns.put(0, new HashMap<>());
-        Consumer.consumerSigns.put(1, new HashMap<>());
-        Consumer.consumerInventories.put(0, new HashMap<>());
-        Consumer.consumerInventories.put(1, new HashMap<>());
-        Consumer.consumerBlockList.put(0, new HashMap<>());
-        Consumer.consumerBlockList.put(1, new HashMap<>());
-        Consumer.consumerObjectArrayList.put(0, new HashMap<>());
-        Consumer.consumerObjectArrayList.put(1, new HashMap<>());
-        Consumer.consumerObjectList.put(0, new HashMap<>());
-        Consumer.consumerObjectList.put(1, new HashMap<>());
-        Consumer.consumerContainers.put(0, new HashMap<>());
-        Consumer.consumerContainers.put(1, new HashMap<>());
+    }
+
+    public static boolean isConsumerThread() {
+        return Thread.currentThread() == consumerThread;
     }
 
     public static boolean isRunning() {
@@ -163,8 +163,64 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
         return persistenceHalted;
     }
 
+    public static boolean claimLookupPause() throws InterruptedException {
+        synchronized (pauseMonitor) {
+            while (isPaused && !persistenceHalted) {
+                pauseMonitor.wait(1L);
+            }
+            if (persistenceHalted) {
+                return false;
+            }
+            operationPaused = true;
+            isPaused = true;
+            return true;
+        }
+    }
+
+    public static boolean tryClaimConsumerPause() {
+        synchronized (pauseMonitor) {
+            if (isPaused || persistenceHalted) {
+                return false;
+            }
+            operationPaused = true;
+            isPaused = true;
+            return true;
+        }
+    }
+
+    public static void releaseOperationPause() {
+        synchronized (pauseMonitor) {
+            operationPaused = false;
+            isPaused = maintenancePaused;
+            pauseMonitor.notifyAll();
+        }
+    }
+
+    public static void setMaintenancePaused(boolean paused) {
+        synchronized (pauseMonitor) {
+            maintenancePaused = paused;
+            isPaused = operationPaused || maintenancePaused;
+            pauseMonitor.notifyAll();
+        }
+    }
+
+    public static boolean isPauseAcknowledged() {
+        return pausedSuccess;
+    }
+
     public static void lockDatabaseAccess() {
         databaseLifecycle.readLock().lock();
+    }
+
+    public static boolean tryLockDatabaseAccess() {
+        if (isDatabaseReloadBlocked() || !databaseLifecycle.readLock().tryLock()) {
+            return false;
+        }
+        if (isDatabaseReloadBlocked()) {
+            unlockDatabaseAccess();
+            return false;
+        }
+        return true;
     }
 
     public static void unlockDatabaseAccess() {
@@ -193,6 +249,16 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
 
     public static boolean isDatabaseReloadRunning() {
         return databaseReloadRunning;
+    }
+
+    public static boolean trySetManualPause(boolean paused) {
+        synchronized (rollbackPurgeGate) {
+            if (databaseReloadPaused || persistenceHalted || ConfigHandler.converterRunning || ConfigHandler.migrationRunning || ConfigHandler.purgeRunning) {
+                return false;
+            }
+            ConfigHandler.pauseConsumer = paused;
+            return true;
+        }
     }
 
     public static boolean isBackgroundPurgeRunning() {
@@ -268,7 +334,7 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
                 if (resumePersistence) {
                     databaseReloadPaused = false;
                     if (!ConfigHandler.converterRunning) {
-                        isPaused = false;
+                        setMaintenancePaused(false);
                     }
                 }
                 databaseReloadRunning = false;
@@ -441,39 +507,51 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
         }
     }
 
-    private static void pauseConsumer(int process_id) {
+    public static boolean isShutdownDrainStopped() {
+        return databaseReloadBlockedForShutdown && !ConfigHandler.shutdownDrainRunning;
+    }
+
+    private static boolean pauseConsumer(int process_id) throws InterruptedException {
         try {
-            while (Consumer.consumer_id.get(process_id)[1] > 0 || ((ConfigHandler.serverRunning || ConfigHandler.converterRunning || ConfigHandler.migrationRunning) && (Consumer.isPaused || ConfigHandler.pauseConsumer || ConfigHandler.purgeRunning))) {
+            while (Consumer.consumer_id.get(process_id)[1] > 0 || Consumer.isPaused
+                    || ((ConfigHandler.serverRunning || ConfigHandler.converterRunning || ConfigHandler.migrationRunning) && (ConfigHandler.pauseConsumer || ConfigHandler.purgeRunning))) {
+                if (persistenceHalted || isShutdownDrainStopped()) {
+                    return false;
+                }
                 pausedSuccess = true;
                 Thread.sleep(100);
             }
+            return !persistenceHalted && !isShutdownDrainStopped();
         }
-        catch (Exception e) {
-            ErrorReporter.report(e);
+        finally {
+            pausedSuccess = false;
         }
-        pausedSuccess = false;
+    }
+
+    private static boolean lockConsumerDatabase(Lock lock) throws InterruptedException {
+        while (!persistenceHalted && !isShutdownDrainStopped()) {
+            if (lock.tryLock(100L, TimeUnit.MILLISECONDS)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static void processConsumerBatch(int processId, boolean lastRun) throws InterruptedException {
         Lock databaseLock = databaseLifecycle.readLock();
-        databaseLock.lock();
+        if (!lockConsumerDatabase(databaseLock)) {
+            return;
+        }
         try {
-            boolean exclusive = requiresEntityUuidMaintenance(processId);
-            if (exclusive) {
-                databaseLock.unlock();
-                databaseLock = databaseLifecycle.writeLock();
-                databaseLock.lock();
-            }
-            if (databaseReloadPaused || isPaused || persistenceHalted) {
-                return;
-            }
-            if (exclusive && !Database.awaitConnectionDrain(0L)) {
+            if (databaseReloadPaused || isPaused || persistenceHalted || isShutdownDrainStopped()) {
                 return;
             }
             Process.processConsumer(processId, lastRun);
         }
         finally {
-            databaseLock.unlock();
+            if (databaseLock != null) {
+                databaseLock.unlock();
+            }
         }
     }
 
@@ -482,18 +560,20 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
         boolean lastRun = false;
         boolean[] drained = { true, true };
 
-        while (ConfigHandler.serverRunning || ConfigHandler.converterRunning || !lastRun) {
+        while (!isShutdownDrainStopped()
+                && (ConfigHandler.serverRunning || ConfigHandler.converterRunning || !lastRun || hasPendingConsumerData())) {
             if (!ConfigHandler.serverRunning && !ConfigHandler.converterRunning) {
                 lastRun = true;
             }
             if (persistenceHalted) {
-                if (!lastRun) {
-                    if (databaseReloadBlockedForShutdown) {
-                        LockSupport.parkNanos(100_000_000L);
-                    }
-                    else {
-                        errorDelay();
-                    }
+                if (lastRun) {
+                    break;
+                }
+                if (databaseReloadBlockedForShutdown) {
+                    LockSupport.parkNanos(100_000_000L);
+                }
+                else {
+                    errorDelay();
                 }
                 continue;
             }
@@ -516,7 +596,9 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
                     }
                 }
                 Thread.sleep(consumerDelay(lastRun || !drained[0] || !drained[1]));
-                pauseConsumer(process_id);
+                if (!pauseConsumer(process_id)) {
+                    continue;
+                }
                 try {
                     processConsumerBatch(process_id, lastRun);
                 }
@@ -524,17 +606,27 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
                     drained[process_id] = getConsumerSize(process_id) == 0;
                 }
             }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
             catch (Exception e) {
                 ErrorReporter.report(e);
-                errorDelay();
+                if (ConfigHandler.serverRunning || ConfigHandler.converterRunning) {
+                    errorDelay();
+                }
             }
         }
     }
 
     @Override
     public void uncaughtException(Thread thread, Throwable e) {
+        haltPersistence();
         ErrorReporter.report(e);
-        Bukkit.getPluginManager().disablePlugin(CoreProtect.getInstance());
+        CoreProtect plugin = CoreProtect.getInstance();
+        if (plugin != null) {
+            Scheduler.runTask(plugin, () -> Bukkit.getPluginManager().disablePlugin(plugin));
+        }
     }
 
     public static void startConsumer() {

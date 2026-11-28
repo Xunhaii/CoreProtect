@@ -7,6 +7,7 @@ import java.io.InputStream;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,7 +27,6 @@ final class ClickHouseRowBinaryBuffer implements AutoCloseable {
     private final Object[] values;
     private final List<RowSpan> rowSpans = new ArrayList<>();
     private boolean sealed;
-    private boolean failed;
     private boolean rowStarted;
 
     ClickHouseRowBinaryBuffer(List<String> columns, List<String> types) {
@@ -84,7 +84,7 @@ final class ClickHouseRowBinaryBuffer implements AutoCloseable {
         commitRow(description, 0);
     }
 
-    void commitRow(String description, int partitionId) throws SQLException {
+    int commitRow(String description, int partitionId) throws SQLException {
         ensureWritable();
         requireActiveRow();
         if (partitionId < 0) {
@@ -97,9 +97,12 @@ final class ClickHouseRowBinaryBuffer implements AutoCloseable {
             }
             rowSpans.add(new RowSpan(partitionId, start, rows.size() - start));
             rowStarted = false;
+            return start;
         }
         catch (IOException | RuntimeException exception) {
-            failed = true;
+            rows.truncate(start);
+            rowStarted = false;
+            Arrays.fill(values, null);
             throw new SQLException("Failed to encode ClickHouse " + description, exception);
         }
     }
@@ -109,6 +112,7 @@ final class ClickHouseRowBinaryBuffer implements AutoCloseable {
         if (rowStarted) {
             throw new IllegalStateException("ClickHouse RowBinary row is incomplete");
         }
+        Arrays.fill(values, null);
         sealed = true;
     }
 
@@ -152,7 +156,6 @@ final class ClickHouseRowBinaryBuffer implements AutoCloseable {
             }
             rowSpans.remove(rowSpans.size() - 1);
         }
-        failed = false;
         rowStarted = false;
     }
 
@@ -161,14 +164,12 @@ final class ClickHouseRowBinaryBuffer implements AutoCloseable {
         sealed = true;
         rows.reset();
         rowSpans.clear();
+        Arrays.fill(values, null);
     }
 
     private void ensureWritable() {
         if (sealed) {
             throw new IllegalStateException("ClickHouse RowBinary buffer is sealed");
-        }
-        if (failed) {
-            throw new IllegalStateException("ClickHouse RowBinary buffer is invalid after an encoding failure");
         }
     }
 
@@ -244,7 +245,7 @@ final class ClickHouseRowBinaryBuffer implements AutoCloseable {
     }
 
     private static long unsignedInt32(Object value) {
-        long number = value instanceof Integer ? Integer.toUnsignedLong((Integer) value) : ((Number) value).longValue();
+        long number = ((Number) value).longValue();
         if (number < 0 || number > 0xffff_ffffL) {
             throw new IllegalArgumentException("ClickHouse UInt32 value is out of range: " + number);
         }
